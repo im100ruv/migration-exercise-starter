@@ -75,3 +75,31 @@ test('leaves an ambiguous Button unchanged, migrates safe uses, and reports the 
   assert.strictEqual(reports.length, 1);
   assert.ok(/ambiguous\.tsx:4: dynamic or missing variant value/.test(reports[0]));
 });
+
+test('migrates static object spread props', () => {
+  const source = [
+    "import { Button } from '@old/ui';",
+    'const later = { variant: "secondary", size: "sm", block: true };',
+    'export const Example = () => <Button {...later}>Save</Button>;',
+  ].join('\n');
+  const { output, reports } = transform(source, 'spread.tsx');
+
+  assert.strictEqual(reports.length, 0);
+  assert.ok(/import \{ Button \} from "@acme\/ds";/.test(output));
+  assert.ok(/const later = \{ intent: "neutral", size: "small", fullWidth: true \};/.test(output));
+  assert.ok(/<Button \{\.\.\.later\}>Save<\/Button>/.test(output));
+});
+
+test('leaves dynamic/rest spread props unchanged and reports them', () => {
+  const source = [
+    "import { Button } from '@old/ui';",
+    'export const Example = (props) => <Button {...props}>Save</Button>;',
+  ].join('\n');
+  const { output, reports } = transform(source, 'rest-spread.tsx');
+
+  assert.ok(/import \{ Button \} from '@old\/ui';/.test(output));
+  assert.ok(!/@acme\/ds/.test(output));
+  assert.ok(/<Button \{\.\.\.props\}>Save<\/Button>/.test(output));
+  assert.strictEqual(reports.length, 1);
+  assert.ok(/rest-spread\.tsx:2: dynamic\/rest JSX spread props cannot be migrated safely/.test(reports[0]));
+});

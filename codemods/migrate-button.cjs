@@ -98,11 +98,124 @@ function setStringValue(node, value) {
   }
 }
 
-function planAttributeChanges(element, j, variantPropNames) {
+function planAttributeChanges(element, j, variantPropNames, elementPath) {
+  const spreadAttributes = element.openingElement.attributes.filter(
+    (attribute) => attribute.type === 'JSXSpreadAttribute',
+  );
+  const staticSpreadKeys = new Set();
+  const spreadChanges = [];
+
+  for (const spreadAttribute of spreadAttributes) {
+    const expression = spreadAttribute.argument;
+    let spreadObject = null;
+
+    if (expression.type === 'ObjectExpression') {
+      spreadObject = expression;
+    } else if (expression.type === 'Identifier') {
+      const bindings = elementPath?.scope?.lookup?.(expression.name)?.getBindings?.()[expression.name] || [];
+      for (const binding of bindings) {
+        const declarator = binding.parentPath?.node;
+        if (
+          declarator?.type === 'VariableDeclarator' &&
+          declarator.id.type === 'Identifier' &&
+          declarator.id.name === expression.name &&
+          declarator.init?.type === 'ObjectExpression'
+        ) {
+          spreadObject = declarator.init;
+          break;
+        }
+      }
+    }
+
+    if (!spreadObject) {
+      return {
+        safe: false,
+        reason: 'dynamic/rest JSX spread props cannot be migrated safely',
+      };
+    }
+
+    for (const property of spreadObject.properties) {
+      if (property.type !== 'ObjectProperty' && property.type !== 'Property') {
+        return {
+          safe: false,
+          reason: 'unsupported spread property cannot be migrated safely',
+        };
+      }
+
+      const key =
+        property.key?.type === 'Identifier'
+          ? property.key.name
+          : property.key?.type === 'StringLiteral'
+            ? property.key.value
+            : property.key?.type === 'Literal'
+              ? String(property.key.value)
+              : null;
+      if (!key) {
+        return {
+          safe: false,
+          reason: 'dynamic spread property key cannot be migrated safely',
+        };
+      }
+
+      if (key === 'variant') {
+        const mapped = property.value?.type === 'StringLiteral' || property.value?.type === 'Literal'
+          ? VARIANT_MAP[property.value.value]
+          : null;
+        if (!mapped) {
+          return {
+            safe: false,
+            reason: 'dynamic or unrecognized spread variant value',
+          };
+        }
+        spreadChanges.push(() => {
+          property.key = j.identifier('intent');
+          setStringValue(property.value, mapped);
+        });
+        staticSpreadKeys.add('intent');
+      } else if (key === 'size') {
+        const mapped = property.value?.type === 'StringLiteral' || property.value?.type === 'Literal'
+          ? SIZE_MAP[property.value.value]
+          : null;
+        if (!mapped) {
+          return {
+            safe: false,
+            reason: 'dynamic or unrecognized spread size value',
+          };
+        }
+        spreadChanges.push(() => setStringValue(property.value, mapped));
+        staticSpreadKeys.add('size');
+      } else if (key === 'block') {
+        spreadChanges.push(() => {
+          property.key = j.identifier('fullWidth');
+        });
+        staticSpreadKeys.add('fullWidth');
+      } else {
+        staticSpreadKeys.add(key);
+      }
+    }
+  }
+
   const attributes = element.openingElement.attributes.filter(
     (attribute) => attribute.type === 'JSXAttribute',
   );
   const names = attributes.map((attribute) => attribute.name.name);
+  const normalizedDirectNames = new Set(
+    names.map((name) =>
+      name === 'variant'
+        ? 'intent'
+        : name === 'block'
+          ? 'fullWidth'
+          : name,
+    ),
+  );
+  for (const name of staticSpreadKeys) {
+    if (normalizedDirectNames.has(name)) {
+      return {
+        safe: false,
+        reason: `spread and direct "${name}" props conflict`,
+      };
+    }
+  }
   const changes = [];
 
   for (const [source, target, mapping] of [
@@ -176,7 +289,13 @@ function planAttributeChanges(element, j, variantPropNames) {
     });
   }
 
-  return { safe: true, apply: () => changes.forEach((change) => change()) };
+  return {
+    safe: true,
+    apply: () => {
+      spreadChanges.forEach((change) => change());
+      changes.forEach((change) => change());
+    },
+  };
 }
 
 function jsxNameForBinding(element, specifier, j) {
@@ -392,7 +511,7 @@ module.exports = function migrateButton(fileInfo, api, options = {}) {
       foundButtonUse = true;
       const plans = elements.map((path) => ({
         path,
-        plan: planAttributeChanges(path.node, j, variantPropNames),
+        plan: planAttributeChanges(path.node, j, variantPropNames, path),
       }));
       const safePlans = plans.filter(({ plan }) => plan.safe);
       const allSafe = safePlans.length === plans.length && unsupported.length === 0;
@@ -443,7 +562,7 @@ module.exports = function migrateButton(fileInfo, api, options = {}) {
       foundButtonUse = true;
       const plans = elements.map((path) => ({
         path,
-        plan: planAttributeChanges(path.node, j, variantPropNames),
+        plan: planAttributeChanges(path.node, j, variantPropNames, path),
       }));
       const allSafe = plans.every(({ plan }) => plan.safe) && unsupported.length === 0;
       if (!allSafe) {
